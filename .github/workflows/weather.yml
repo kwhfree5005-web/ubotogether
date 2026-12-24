@@ -1,0 +1,210 @@
+# 영유아 이음터: 기상청·에어코리아 자료를 한 시간마다 받아 weather-data 가지에 저장한다
+# 준비: Settings > Secrets and variables > Actions 에 DATA_GO_KR_KEY(공공데이터포털 인증키)를 먼저 넣는다
+name: 날씨 받기
+on:
+  schedule:
+    - cron: '23 20-23 * * *'   # 한국 시각 오전 5~8시
+    - cron: '23 0-9 * * *'     # 한국 시각 오전 9시~오후 6시
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/weather.yml']
+permissions:
+  contents: write
+concurrency:
+  group: weather
+jobs:
+  weather:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 자료 받기
+        shell: python
+        env:
+          DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          # 기상청 단기예보·자외선지수, 에어코리아 측정값·예보를 17개 시도별로 모아 weather.json을 만든다
+          import json, os, re, sys, time, math, datetime as D, urllib.request as R, urllib.parse as U
+          KEY = os.environ.get('DATA_GO_KR_KEY', '').strip()
+          if not KEY:
+              sys.exit('DATA_GO_KR_KEY가 비어 있습니다. 저장소 Settings > Secrets and variables > Actions에 인증키를 넣어 주세요.')
+          if '%' in KEY:
+              KEY = U.unquote(KEY)
+          BASE = os.environ.get('API_BASE', 'https://apis.data.go.kr')
+          WAIT = float(os.environ.get('API_WAIT', '0.7'))
+          KST = D.timezone(D.timedelta(hours=9))
+          NOW = D.datetime.fromisoformat(os.environ['FAKE_NOW']) if os.environ.get('FAKE_NOW') else D.datetime.now(KST).replace(tzinfo=None)
+          TODAY = NOW.strftime('%Y-%m-%d')
+          # 이름: 위도, 경도, 자외선 행정구역코드, 에어코리아 시도 이름 후보
+          CITY = {
+           '서울': (37.57, 126.98, '1100000000', ['서울']), '부산': (35.18, 129.08, '2600000000', ['부산']),
+           '대구': (35.87, 128.60, '2700000000', ['대구']), '인천': (37.46, 126.71, '2800000000', ['인천']),
+           '광주': (35.16, 126.85, '2900000000', ['광주', '전남광주']), '대전': (36.35, 127.38, '3000000000', ['대전']),
+           '울산': (35.54, 129.31, '3100000000', ['울산']), '세종': (36.48, 127.29, '3600000000', ['세종']),
+           '경기': (37.27, 127.01, '4100000000', ['경기', '경기남부']), '강원': (37.88, 127.73, '5100000000', ['강원', '영서']),
+           '충북': (36.64, 127.49, '4300000000', ['충북']), '충남': (36.60, 126.66, '4400000000', ['충남']),
+           '전북': (35.82, 127.11, '5200000000', ['전북']), '전남': (34.82, 126.46, '4600000000', ['전남', '전남광주']),
+           '경북': (36.57, 128.73, '4700000000', ['경북']), '경남': (35.23, 128.68, '4800000000', ['경남']),
+           '제주': (33.50, 126.53, '5000000000', ['제주'])}
+          why = {}
+
+          def call(name, path, **q):
+              url = BASE + path + '?' + U.urlencode({'serviceKey': KEY, **q})
+              msg = ''
+              for n in range(3):
+                  time.sleep(WAIT * (1 + 4 * n))
+                  try:
+                      with R.urlopen(R.Request(url, headers={'User-Agent': 'ieumteo'}), timeout=30) as r:
+                          t = r.read().decode('utf-8', 'replace')
+                      if t.lstrip().startswith('<') or not t.strip():
+                          m = re.search(r'<(?:returnAuthMsg|errMsg|resultMsg)>([^<]+)', t)
+                          msg = m.group(1) if m else '알 수 없는 응답'
+                          if 'KEY' in msg or 'DENIED' in msg:
+                              break
+                          continue
+                      j = json.loads(t)['response']
+                      if str(j['header']['resultCode']) == '00':
+                          it = (j.get('body') or {}).get('items') or []
+                          it = it.get('item', []) if isinstance(it, dict) else it
+                          return it if isinstance(it, list) else [it]
+                      msg = str(j['header'].get('resultMsg', ''))
+                      if 'NO' in msg and 'DATA' in msg:
+                          break
+                  except Exception as e:  # 인증키가 기록에 남지 않게 주소는 적지 않는다
+                      msg = 'HTTP %s' % e.code if hasattr(e, 'code') else type(e).__name__
+              why[name] = msg or '응답 없음'
+              return []
+
+          def num(v):
+              try:
+                  return float(v)
+              except (TypeError, ValueError):
+                  return None
+
+          def rain(v):
+              v = str(v)
+              if '없음' in v or v in ('0', '-', '', 'None'):
+                  return 0
+              if '미만' in v:
+                  return 0.5
+              n = [float(x) for x in re.findall(r'\d+(?:\.\d+)?', v)]
+              return round(sum(n) / len(n), 1) if n else 0
+
+          def grid(lat, lon):
+              d = math.pi / 180; re_ = 6371.00877 / 5; a, b, ol, la = 30 * d, 60 * d, 126 * d, 38 * d
+              t = lambda x: math.tan(math.pi / 4 + x / 2)
+              sn = math.log(math.cos(a) / math.cos(b)) / math.log(t(b) / t(a))
+              sf = t(a) ** sn * math.cos(a) / sn
+              ro = re_ * sf / t(la) ** sn; ra = re_ * sf / t(lat * d) ** sn; th = (lon * d - ol) * sn
+              return int(ra * math.sin(th) + 43.5), int(ro - ra * math.cos(th) + 136.5)
+
+          def previous():
+              repo, tok = os.environ.get('GITHUB_REPOSITORY'), os.environ.get('GITHUB_TOKEN')
+              if not repo or not tok:
+                  return {}
+              try:
+                  q = R.Request(f'https://api.github.com/repos/{repo}/contents/weather.json?ref=weather-data', headers={'Authorization': 'Bearer ' + tok, 'Accept': 'application/vnd.github.raw+json'})
+                  return json.loads(R.urlopen(q, timeout=30).read())
+              except Exception:
+                  return {}
+
+          def bases():
+              # 02시부터 3시간마다 발표, 15분쯤 뒤부터 조회. 최신부터 차례로
+              t, out = NOW - D.timedelta(minutes=15), []
+              for back in range(0, 30):
+                  x = t - D.timedelta(hours=back)
+                  if x.hour % 3 == 2:
+                      out.append(x.replace(minute=0))
+              return out[:2]
+
+          def forecast(name, nx, ny, base):
+              return call('단기예보', '/1360000/VilageFcstInfoService_2.0/getVilageFcst', pageNo=1, numOfRows=1200, dataType='JSON', base_date=base.strftime('%Y%m%d'), base_time=base.strftime('%H00'), nx=nx, ny=ny)
+
+          prev = previous().get('city', {})
+          out = {}
+          for c, (lat, lon, area, _) in CITY.items():
+              days = {d: v for d, v in prev.get(c, {}).get('days', {}).items() if d >= TODAY}
+              nx, ny = grid(lat, lon)
+              todo = bases()
+              early = NOW.replace(hour=2, minute=0, second=0, microsecond=0)
+              runs = [todo[0]]
+              if days.get(TODAY, {}).get('lo') is None and NOW > early + D.timedelta(minutes=15) and todo[0] != early:
+                  runs.insert(0, early)          # 오늘 최저기온과 지난 시간 예보는 02시 발표에만 있다
+              got = False
+              for b in runs:
+                  rows = forecast(c, nx, ny, b)
+                  if not rows and b == todo[0]:
+                      rows = forecast(c, nx, ny, todo[1])
+                  for x in rows:
+                      f = x['fcstDate']; d = f'{f[:4]}-{f[4:6]}-{f[6:]}'; h = str(int(x['fcstTime'][:2])); k = x['category']; v = x['fcstValue']
+                      if d < TODAY:
+                          continue
+                      got = True
+                      day = days.setdefault(d, {}); hr = day.setdefault('h', {}).setdefault(h, {})
+                      if k == 'TMN': day['lo'] = num(v)
+                      elif k == 'TMX': day['hi'] = num(v)
+                      elif k == 'TMP': hr['t'] = num(v)
+                      elif k == 'POP': hr['pp'] = num(v)
+                      elif k == 'PCP': hr['mm'] = rain(v)
+                      elif k == 'PTY': hr['pty'] = int(num(v) or 0)
+                      elif k == 'SKY': hr['sky'] = int(num(v) or 0)
+                      elif k == 'WSD': hr['w'] = num(v)
+              u = NOW - D.timedelta(minutes=20); u = u.replace(hour=u.hour // 3 * 3, minute=0, second=0, microsecond=0)
+              rows = call('자외선지수', '/1360000/LivingWthrIdxServiceV5/getUVIdxV5', pageNo=1, numOfRows=10, dataType='JSON', areaNo=area, time=u.strftime('%Y%m%d%H'))
+              if rows:
+                  s = re.sub(r'\D', '', str(rows[0].get('date', ''))) or u.strftime('%Y%m%d%H')
+                  s = D.datetime.strptime(s[:10], '%Y%m%d%H')
+                  for n in range(0, 76, 3):
+                      v = num(rows[0].get(f'h{n}'))
+                      if v is None: continue
+                      t = s + D.timedelta(hours=n); d = t.strftime('%Y-%m-%d')
+                      if d >= TODAY:
+                          days.setdefault(d, {}).setdefault('uv', {})[str(t.hour)] = v
+              if got or days:
+                  out[c] = {'days': days, 'ok': got}
+
+          st = call('에어코리아 측정', '/B552584/ArpltnInforInqireSvc/getCtprvnRltmMesureDnsty', returnType='json', numOfRows=1000, pageNo=1, sidoName='전국', ver='1.0')
+          for c, (_, _, _, names) in CITY.items():
+              mine = next((l for l in ([x for x in st if x.get('sidoName') == n] for n in names) if l), [])
+              a = {}
+              for k, f in (('p10', 'pm10Value'), ('pm', 'pm25Value'), ('o3', 'o3Value')):
+                  v = [n for n in (num(x.get(f)) for x in mine) if n is not None and n >= 0]
+                  if v: a[k] = round(sum(v) / len(v), 4 if k == 'o3' else 0)
+              if a:
+                  a['t'] = max((str(x.get('dataTime') or '') for x in mine), default='')
+                  out.setdefault(c, {'days': {}, 'ok': False})['air'] = a
+
+          best = {}
+          for back in (0, 1):
+              for x in call('에어코리아 예보', '/B552584/ArpltnInforInqireSvc/getMinuDustFrcstDspth', returnType='json', numOfRows=100, pageNo=1, searchDate=(NOW - D.timedelta(days=back)).strftime('%Y-%m-%d')):
+                  k = (x.get('informCode'), x.get('informData'))
+                  if x.get('informGrade') and (k not in best or str(x.get('dataTime')) > str(best[k].get('dataTime'))): best[k] = x
+              if best: break
+          for (code, d), x in best.items():
+              f = {'PM10': 'p10', 'PM25': 'pm', 'O3': 'o3'}.get(code)
+              if not f or not d or d < TODAY: continue
+              g = dict(re.findall(r'([가-힣]+)\s*:\s*([가-힣 ]+)', x['informGrade']))
+              for c, (_, _, _, names) in CITY.items():
+                  v = next((g[n].strip() for n in names if n in g), None)
+                  if v and c in out: out[c].setdefault('grade', {}).setdefault(d, {})[f] = v
+
+          ok = [c for c in out if out[c].get('ok')]
+          print(f'예보 {len(ok)}곳, 측정값 {sum("air" in v for v in out.values())}곳, 예보등급 {sum("grade" in v for v in out.values())}곳')
+          for k, v in why.items(): print(f'주의: {k} - {v}')
+          if not ok:
+              sys.exit('기상청 단기예보를 받지 못해 저장하지 않았습니다. 활용신청 승인과 인증키를 확인해 주세요. 신청 직후라면 한두 시간 뒤 다시 실행해 주세요.')
+          for v in out.values(): v.pop('ok', None)
+          os.makedirs('out', exist_ok=True)
+          json.dump({'made': NOW.strftime('%Y-%m-%d %H:%M'), 'city': out}, open('out/weather.json', 'w'), ensure_ascii=False, separators=(',', ':'))
+      - name: 저장하기
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          git init -q -b weather-data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add weather.json
+          git commit -q -m "날씨 $(TZ=Asia/Seoul date '+%m-%d %H:%M')"
+          git push -q -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" weather-data
+ 
