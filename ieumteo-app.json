@@ -1,0 +1,26 @@
+{
+ "name": "영유초 이음터",
+ "short_name": "영유초 이음터",
+ "description": "유치원·어린이집 교사를 위한 놀이수업 도우미",
+ "lang": "ko",
+ "id": "./",
+ "start_url": "./",
+ "scope": "./",
+ "display": "minimal-ui",
+ "background_color": "#ffd02e",
+ "theme_color": "#ffd02e",
+ "icons": [
+  {
+   "src": "ieumteo-icon.png",
+   "sizes": "512x512",
+   "type": "image/png",
+   "purpose": "any"
+  },
+  {
+   "src": "ieumteo-icon.png",
+   "sizes": "512x512",
+   "type": "image/png",
+   "purpose": "maskable"
+  }
+ ]
+}
