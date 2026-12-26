@@ -3,7 +3,7 @@
  "short_name": "영유초 이음터",
  "description": "유치원·어린이집 교사를 위한 놀이수업 도우미",
  "lang": "ko",
- "id": "./",
+ "id": "/ubotogether/",
  "start_url": "./",
  "scope": "./",
  "display": "minimal-ui",
