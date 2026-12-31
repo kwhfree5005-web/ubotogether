@@ -24,7 +24,7 @@ jobs:
           DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
         run: |
           # 전국 시·군·구 격자별 기상청 단기예보, 시도별 에어코리아 측정값과 자외선지수를 out/에 만든다
-          import json, os, re, sys, time, math, datetime as D, urllib.request as R, urllib.parse as U
+          import json, os, re, sys, time, threading, http.client, datetime as D, urllib.parse as U
           from concurrent.futures import ThreadPoolExecutor
           KEY = os.environ.get('DATA_GO_KR_KEY', '').strip()
           if not KEY:
@@ -43,25 +43,53 @@ jobs:
           why = {}
           END = time.time() + 900  # 15분이 지나면 남은 곳은 앞서 받은 자료를 두고 다음 차례에 받는다
 
+          HOST = U.urlparse(BASE)
+          LOC = threading.local()
+          STAT = {'연결 실패': 0, '받음': 0}
+
+          def fetch(path):
+              # 해외에서는 연결이 자주 실패해, 한 번 맺은 연결을 작업마다 계속 쓴다
+              c = getattr(LOC, 'c', None)
+              if c is None:
+                  c = (http.client.HTTPSConnection if HOST.scheme == 'https' else http.client.HTTPConnection)(HOST.netloc, timeout=8)
+                  try:
+                      c.connect()
+                  except OSError:
+                      STAT['연결 실패'] += 1
+                      raise
+                  c.sock.settimeout(25)
+                  LOC.c = c
+              try:
+                  c.request('GET', path, headers={'User-Agent': 'allinone', 'Connection': 'keep-alive'})
+                  r = c.getresponse()
+                  t = r.read().decode('utf-8', 'replace')
+                  if r.will_close:
+                      c.close()
+                      LOC.c = None
+                  return r.status, t
+              except Exception:
+                  c.close()
+                  LOC.c = None
+                  raise
+
           def call(name, path, **q):
-              url = BASE + path + '?' + U.urlencode({'serviceKey': KEY, **q})
               msg = ''
-              for n in range(3):
+              for n in range(8):
                   if time.time() > END:
                       msg = msg or '시간 초과'
                       break
-                  time.sleep(WAIT * (1 + 5 * n))
+                  time.sleep(WAIT * (1 + n))
                   try:
-                      with R.urlopen(R.Request(url, headers={'User-Agent': 'allinone'}), timeout=20) as r:
-                          t = r.read().decode('utf-8', 'replace')
-                      if t.lstrip().startswith('<') or not t.strip():
+                      code, t = fetch(path + '?' + U.urlencode({'serviceKey': KEY, **q}))
+                      if t.lstrip().startswith('<') or not t.lstrip().startswith('{'):
                           m = re.search(r'<(?:returnAuthMsg|errMsg|resultMsg)>([^<]+)', t)
-                          msg = m.group(1) if m else '알 수 없는 응답'
+                          msg = m.group(1) if m else f'HTTP {code}'
                           if 'KEY' in msg or 'DENIED' in msg:
                               break
                           continue
                       j = json.loads(t)['response']
                       if str(j['header']['resultCode']) == '00':
+                          STAT['받음'] += 1
                           it = (j.get('body') or {}).get('items') or []
                           it = it.get('item', []) if isinstance(it, dict) else it
                           return it if isinstance(it, list) else [it]
@@ -69,7 +97,7 @@ jobs:
                       if 'NO' in msg and 'DATA' in msg:
                           break
                   except Exception as e:  # 인증키가 기록에 남지 않게 주소는 적지 않는다
-                      msg = 'HTTP %s' % e.code if hasattr(e, 'code') else type(e).__name__
+                      msg = type(e).__name__
               why[name] = msg or '응답 없음'
               return []
 
@@ -129,7 +157,7 @@ jobs:
                   json.dump(p, open(f'out/g/{g}.json', 'w'), separators=(',', ':'))
               return bool(l)
           need = set(todo)
-          with ThreadPoolExecutor(12) as ex:
+          with ThreadPoolExecutor(8) as ex:
               got = sum(ex.map(one, GRID))
 
           air = s.get('air', {})
@@ -158,6 +186,7 @@ jobs:
               with ThreadPoolExecutor(6) as ex:
                   list(ex.map(sun, SIDO))
           have = len(os.listdir('out/g'))
+          print(STAT)
           print(f'발표 {tag}, 격자 {len(GRID)}곳 가운데 새로 받은 곳 {got}, 저장 {have}, 대기 측정 {len(air)}, 자외선 {len(uv)}')
           for k, v in why.items():
               print(f'주의: {k} - {v}')
